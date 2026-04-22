@@ -1,0 +1,76 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  tier         String   @default("free")
+  referredById String?
+  referredBy   User?    @relation("Referrer", fields: [referredById], references: [id])
+  referrals    User[]   @relation("Referrer")
+  subscriptions Subscription[]
+  charges      Charge[]
+  referralsMade Referral[] @relation("Referrer")
+  referralReceived Referral? @relation("Referee")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model Plan {
+  id                String   @id @default(cuid())
+  slug              String   @unique
+  name              String
+  description       String
+  monthlyPriceCents Int
+  tier              String
+  subscriptions     Subscription[]
+  createdAt         DateTime @default(now())
+}
+
+model Subscription {
+  id               String    @id @default(cuid())
+  userId           String
+  user             User      @relation(fields: [userId], references: [id])
+  planId           String
+  plan             Plan      @relation(fields: [planId], references: [id])
+  status           String
+  startedAt        DateTime  @default(now())
+  currentPeriodEnd DateTime
+  cancelledAt      DateTime?
+  charges          Charge[]
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+}
+
+model Charge {
+  id             String       @id @default(cuid())
+  userId         String
+  user           User         @relation(fields: [userId], references: [id])
+  subscriptionId String
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id])
+  amountCents    Int
+  currency       String       @default("USD")
+  type           String
+  status         String
+  createdAt      DateTime     @default(now())
+}
+
+model Referral {
+  id                String    @id @default(cuid())
+  referrerId        String
+  referrer          User      @relation("Referrer", fields: [referrerId], references: [id])
+  refereeId         String    @unique
+  referee           User      @relation("Referee", fields: [refereeId], references: [id])
+  code              String    @unique
+  status            String
+  attributedAt      DateTime?
+  creditAmountCents Int       @default(0)
+  createdAt         DateTime  @default(now())
+}
