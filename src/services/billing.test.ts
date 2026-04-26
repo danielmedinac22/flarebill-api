@@ -1,5 +1,9 @@
 import { describe, it, expect } from '@jest/globals';
-import { calculateFirstCharge, calculateRecurringCharge } from './billing';
+import {
+  calculateFirstCharge,
+  calculateRecurringCharge,
+  computeReferralFirstChargeDiscountCents,
+} from './billing';
 
 describe('calculateFirstCharge — enterprise referral first-charge discount (MSH-001)', () => {
   it('applies a 20% one-time discount when tier=enterprise, referral attributed, and flag enabled', () => {
@@ -152,13 +156,10 @@ describe('calculateFirstCharge — enterprise referral first-charge discount (MS
 });
 
 describe('calculateRecurringCharge — referral discount must NOT leak into renewals (MSH-001 AC-4)', () => {
-  it('returns the standard enterprise recurring price with zero referral discount, even when the original checkout was referral-attributed', () => {
-    // Baseline: enterprise renewal with no referral context whatsoever.
-    // This is the current (pre-change) recurring Quote shape and is the
-    // authoritative reference for "what a renewal looks like".
-    const baseline = calculateRecurringCharge({
-      tier: 'enterprise',
-    });
+  it('returns the standard enterprise recurring price with zero referral discount, even when the original checkout received the referral discount', () => {
+    // Baseline: a standard enterprise renewal with no referral context at all.
+    // This represents the canonical recurring Quote for the enterprise tier.
+    const baseline = calculateRecurringCharge({ tier: 'enterprise' });
 
     // Sanity: baseline is a well-formed recurring Quote in integer cents.
     expect(Number.isInteger(baseline.subtotalCents)).toBe(true);
@@ -280,5 +281,82 @@ describe('calculateRecurringCharge — referral discount must NOT leak into rene
         (variant as Record<string, unknown>).discountSource,
       ).toBeUndefined();
     }
+  });
+});
+
+describe('computeReferralFirstChargeDiscountCents — floor rounding rule (MSH-001 AC-9)', () => {
+  // AC-9: the 20% referral discount must round DOWN to the nearest integer cent
+  // (favoring revenue). The rule is `Math.floor(subtotalCents * 2000 / 10000)`,
+  // documented in billing.ts. These cases pin the rule against subtotals where
+  // 20% is fractional — proving the helper never returns a non-integer cent and
+  // never rounds up.
+  const FLOOR_RULE = (subtotalCents: number) =>
+    Math.floor((subtotalCents * 2000) / 10000);
+
+  it.each([
+    // subtotal, expectedDiscount, note
+    [9999, 1999, '9999 * 0.2 = 1999.8 → floor 1999'],
+    [12345, 2469, '12345 * 0.2 = 2469.0 → exact 2469'],
+    [1, 0, '1 * 0.2 = 0.2 → floor 0 (sub-cent rounds away to revenue)'],
+    [4, 0, '4 * 0.2 = 0.8 → floor 0'],
+    [5, 1, '5 * 0.2 = 1.0 → exact 1 (boundary)'],
+    [9, 1, '9 * 0.2 = 1.8 → floor 1'],
+    [10, 2, '10 * 0.2 = 2.0 → exact 2'],
+    [99, 19, '99 * 0.2 = 19.8 → floor 19'],
+    [100, 20, '100 * 0.2 = 20.0 → exact 20'],
+    [333, 66, '333 * 0.2 = 66.6 → floor 66'],
+    [49999, 9999, '49999 * 0.2 = 9999.8 → floor 9999'],
+  ])(
+    'subtotalCents=%i → discountCents=%i (%s)',
+    (subtotalCents, expectedDiscount) => {
+      const discountCents = computeReferralFirstChargeDiscountCents(subtotalCents);
+
+      // Discount must be a non-negative integer cents value.
+      expect(Number.isInteger(discountCents)).toBe(true);
+      expect(discountCents).toBeGreaterThanOrEqual(0);
+
+      // Conforms to the documented floor rule exactly.
+      expect(discountCents).toBe(expectedDiscount);
+      expect(discountCents).toBe(FLOOR_RULE(subtotalCents));
+
+      // Floor semantics: never rounds up, never exceeds the mathematical 20%.
+      expect(discountCents).toBeLessThanOrEqual(subtotalCents * 0.2);
+
+      // The implied total (subtotal - discount) is also an integer cents value
+      // and is non-negative — invariant: money-fields-are-integer-cents.
+      const totalCents = subtotalCents - discountCents;
+      expect(Number.isInteger(totalCents)).toBe(true);
+      expect(totalCents).toBeGreaterThanOrEqual(0);
+    },
+  );
+
+  it('a zero subtotal yields a zero discount (degenerate but legal integer-cents case)', () => {
+    const discountCents = computeReferralFirstChargeDiscountCents(0);
+    expect(Number.isInteger(discountCents)).toBe(true);
+    expect(discountCents).toBe(0);
+  });
+
+  it('end-to-end: calculateFirstCharge enterprise+referral quote respects the same floor rule', () => {
+    // Cross-check: whatever subtotal the enterprise first charge produces, the
+    // discount on the resulting Quote must equal the helper's output for that
+    // subtotal — the helper is the single source of truth for the rounding rule.
+    const quote = calculateFirstCharge({
+      tier: 'enterprise',
+      referral: { code: 'REF-ABC123', attributed: true },
+      flags: { enterpriseReferralFirstChargeDiscount: true },
+    });
+
+    expect(Number.isInteger(quote.subtotalCents)).toBe(true);
+    expect(Number.isInteger(quote.discountCents)).toBe(true);
+    expect(Number.isInteger(quote.totalCents)).toBe(true);
+
+    expect(quote.discountCents).toBe(
+      computeReferralFirstChargeDiscountCents(quote.subtotalCents),
+    );
+    expect(quote.discountCents).toBe(FLOOR_RULE(quote.subtotalCents));
+    expect(quote.totalCents).toBe(quote.subtotalCents - quote.discountCents);
+
+    // Floor semantics never exceeds the mathematical 20%.
+    expect(quote.discountCents).toBeLessThanOrEqual(quote.subtotalCents * 0.2);
   });
 });
