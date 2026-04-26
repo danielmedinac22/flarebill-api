@@ -189,3 +189,238 @@ describe('POST /subscriptions/:id/renew — referral discount must NOT affect re
     expect(analyticsSink.validationErrors).toEqual([]);
   });
 });
+
+/**
+ * MSH-001 / T-12
+ *
+ * AC-10: GIVEN a checkout was already confirmed BEFORE the feature flag was
+ * enabled, WHEN the rollout flips on, THEN no backfill or retroactive credit
+ * is issued — only checkouts confirmed AFTER flag-on with a valid attributed
+ * referral receive the discount.
+ *
+ * In other words: the flag check must happen at checkout time, not at renewal
+ * time, and the renewal path must never look back at the user's referral
+ * attribution to retroactively credit a previously-undiscounted first charge.
+ *
+ * Invariants exercised:
+ *   - first-and-recurring-paths-independent (api): the renewal path stays
+ *     orthogonal to anything the first-charge path did or didn't do.
+ *   - money-fields-are-integer-cents (cross-repo): the renewed charge amount
+ *     is the canonical full enterprise recurring price in integer cents.
+ *
+ * This test is expected to FAIL on current main because the routes / events
+ * referenced (chargeType discriminator, ReferralAttributed, the renew
+ * endpoint's response shape) only land with the linked impl steps. Once they
+ * land, the no-backfill guarantee is exactly what the impl is required to
+ * preserve.
+ */
+describe('POST /subscriptions/:id/renew — flag flip-on after a pre-flag checkout must NOT backfill the discount (MSH-001 AC-10)', () => {
+  const PRE_FLAG_USER = 'user_msh001_t12';
+
+  beforeEach(() => {
+    resetStore();
+    resetAnalyticsSink();
+    resetFlags();
+  });
+
+  async function setupPreFlagEnterpriseSubscription(app: ReturnType<typeof createApp>) {
+    // Flag is OFF for the entire pre-flag window. The user attributes a
+    // referral first — this is allowed regardless of the flag, since
+    // referral attribution and discount eligibility are intentionally
+    // decoupled.
+    setFlag('referral_first_charge_discount', false);
+
+    await request(app)
+      .post('/referrals/attribute')
+      .set('X-User-Id', PRE_FLAG_USER)
+      .send({ code: REFERRAL_CODE })
+      .expect(200);
+
+    // Confirm enterprise checkout while flag is OFF.
+    const checkoutRes = await request(app)
+      .post('/checkout')
+      .set('X-User-Id', PRE_FLAG_USER)
+      .send({ plan: 'enterprise' })
+      .expect(201);
+
+    // Sanity: with flag OFF, the first charge MUST have been at full price
+    // and MUST NOT carry any referral discount fields. This precondition is
+    // exactly what AC-10 is guarding against silently violating later.
+    const firstCharges = eventsByName('checkout.completed');
+    expect(firstCharges).toHaveLength(1);
+    const firstPayload = firstCharges[0].payload;
+    expect(firstPayload.chargeType).toBe('first');
+    expect(firstPayload.amountCents).toBe(ENTERPRISE_FIRST_CENTS);
+    expect(firstPayload).not.toHaveProperty('referralDiscountCents');
+    expect(firstPayload).not.toHaveProperty('discountSource');
+    expect(firstPayload).not.toHaveProperty('referralCode');
+
+    return {
+      subscriptionId: checkoutRes.body.subscription.id as string,
+      originalCheckoutBody: checkoutRes.body,
+      preFlipFirstChargePayload: firstPayload,
+    };
+  }
+
+  it('flipping the flag on after a pre-flag checkout does NOT issue a retroactive credit on the next renewal', async () => {
+    const app = createApp();
+    const { subscriptionId } = await setupPreFlagEnterpriseSubscription(app);
+
+    // Flip the flag ON — simulating the rollout going live AFTER this user
+    // already paid full price for their first charge.
+    setFlag('referral_first_charge_discount', true);
+    resetAnalyticsSink();
+
+    const res = await request(app)
+      .post(`/subscriptions/${subscriptionId}/renew`)
+      .set('X-User-Id', PRE_FLAG_USER)
+      .expect(200);
+
+    // Renewal charge: must be at the full recurring price, must be a
+    // recurring charge, and must NOT carry any referral discount fields —
+    // even though the user IS a referral-attributed enterprise user and
+    // the flag is now on.
+    expect(res.body.charge.chargeType).toBe('recurring');
+    expect(res.body.charge.amountCents).toBe(ENTERPRISE_RECURRING_CENTS);
+    expect(res.body.charge.amountCents).not.toBe(ENTERPRISE_FIRST_DISCOUNTED_CENTS);
+    expect(res.body.charge).not.toHaveProperty('referralDiscountCents');
+    expect(res.body.charge).not.toHaveProperty('discountSource');
+    expect(res.body.charge).not.toHaveProperty('referralCode');
+
+    // No "credit" or "adjustment" surface should appear in the response.
+    expect(res.body).not.toHaveProperty('credit');
+    expect(res.body).not.toHaveProperty('adjustment');
+    expect(res.body).not.toHaveProperty('refund');
+    expect(res.body.subscription).not.toHaveProperty('referralDiscountCents');
+    expect(res.body.subscription).not.toHaveProperty('discountSource');
+  });
+
+  it('post-flip renewal emits unchanged SubscriptionRenewed at full priceCents with no referral fields', async () => {
+    const app = createApp();
+    const { subscriptionId } = await setupPreFlagEnterpriseSubscription(app);
+
+    setFlag('referral_first_charge_discount', true);
+    resetAnalyticsSink();
+
+    await request(app)
+      .post(`/subscriptions/${subscriptionId}/renew`)
+      .set('X-User-Id', PRE_FLAG_USER)
+      .expect(200);
+
+    const renewed = eventsByName('subscription.renewed');
+    expect(renewed).toHaveLength(1);
+    const renewedPayload = renewed[0].payload;
+
+    // Golden key set — identical shape to the pre-MSH-001 SubscriptionRenewed
+    // payload. AC-10 forbids any retroactive-credit fields from sneaking in.
+    expect(Object.keys(renewedPayload).sort()).toEqual(
+      [
+        'amountCents',
+        'currency',
+        'plan',
+        'subscriptionId',
+        'userId',
+      ].sort(),
+    );
+
+    expect(renewedPayload.subscriptionId).toBe(subscriptionId);
+    expect(renewedPayload.userId).toBe(PRE_FLAG_USER);
+    expect(renewedPayload.plan).toBe('enterprise');
+    expect(renewedPayload.amountCents).toBe(ENTERPRISE_RECURRING_CENTS);
+    expect(renewedPayload.currency).toBe('USD');
+
+    expect(renewedPayload).not.toHaveProperty('referralDiscountCents');
+    expect(renewedPayload).not.toHaveProperty('discountSource');
+    expect(renewedPayload).not.toHaveProperty('referralCode');
+
+    // The recurring ChargeCompleted likewise must be clean.
+    const recurring = eventsByName('checkout.completed');
+    expect(recurring).toHaveLength(1);
+    expect(recurring[0].payload.chargeType).toBe('recurring');
+    expect(recurring[0].payload.amountCents).toBe(ENTERPRISE_RECURRING_CENTS);
+    expect(recurring[0].payload).not.toHaveProperty('referralDiscountCents');
+    expect(recurring[0].payload).not.toHaveProperty('discountSource');
+    expect(recurring[0].payload).not.toHaveProperty('referralCode');
+  });
+
+  it('flipping the flag on does NOT mutate the original first charge or replay analytics for it', async () => {
+    const app = createApp();
+    const { subscriptionId, preFlipFirstChargePayload } =
+      await setupPreFlagEnterpriseSubscription(app);
+
+    // Snapshot the analytics stream produced by the pre-flag checkout.
+    const preFlipEvents = analyticsSink.events.map((e) => ({
+      name: e.name,
+      payload: { ...e.payload },
+    }));
+
+    setFlag('referral_first_charge_discount', true);
+
+    await request(app)
+      .post(`/subscriptions/${subscriptionId}/renew`)
+      .set('X-User-Id', PRE_FLAG_USER)
+      .expect(200);
+
+    // No additional checkout.completed event should ever be emitted for the
+    // original first charge — backfill would manifest either as a duplicate
+    // checkout.completed{chargeType:'first'} or as a credit/adjustment event.
+    const firstCharges = analyticsSink.events.filter(
+      (e) => e.name === 'checkout.completed' && e.payload.chargeType === 'first',
+    );
+    expect(firstCharges).toHaveLength(1);
+
+    // The single first-charge event still equals the pre-flip payload byte-for-byte.
+    expect(firstCharges[0].payload).toEqual(preFlipFirstChargePayload);
+
+    // No retroactive credit/refund/adjustment events were emitted.
+    expect(eventsByName('charge.credit_issued')).toEqual([]);
+    expect(eventsByName('charge.refunded')).toEqual([]);
+    expect(eventsByName('charge.adjusted')).toEqual([]);
+    expect(eventsByName('referral.discount_backfilled')).toEqual([]);
+
+    // And the pre-flip event prefix is still intact (nothing rewritten in place).
+    for (let i = 0; i < preFlipEvents.length; i++) {
+      expect(analyticsSink.events[i].name).toBe(preFlipEvents[i].name);
+      expect(analyticsSink.events[i].payload).toEqual(preFlipEvents[i].payload);
+    }
+
+    // Sanity: validation sink remained clean throughout.
+    expect(analyticsSink.validationErrors).toEqual([]);
+  });
+
+  it('GET /subscriptions/:id after flag-flip + renewal shows full-price first charge unchanged', async () => {
+    const app = createApp();
+    const { subscriptionId } = await setupPreFlagEnterpriseSubscription(app);
+
+    setFlag('referral_first_charge_discount', true);
+
+    await request(app)
+      .post(`/subscriptions/${subscriptionId}/renew`)
+      .set('X-User-Id', PRE_FLAG_USER)
+      .expect(200);
+
+    const subRes = await request(app)
+      .get(`/subscriptions/${subscriptionId}`)
+      .set('X-User-Id', PRE_FLAG_USER)
+      .expect(200);
+
+    // The persisted charge history must contain the original first charge
+    // at full enterprise first price, with NO referral fields retroactively
+    // attached, plus the recurring charge at full price.
+    const charges = subRes.body.subscription.charges as Array<Record<string, unknown>>;
+    expect(Array.isArray(charges)).toBe(true);
+
+    const first = charges.find((c) => c.chargeType === 'first');
+    expect(first).toBeDefined();
+    expect(first!.amountCents).toBe(ENTERPRISE_FIRST_CENTS);
+    expect(first).not.toHaveProperty('referralDiscountCents');
+    expect(first).not.toHaveProperty('discountSource');
+    expect(first).not.toHaveProperty('referralCode');
+
+    const recurring = charges.find((c) => c.chargeType === 'recurring');
+    expect(recurring).toBeDefined();
+    expect(recurring!.amountCents).toBe(ENTERPRISE_RECURRING_CENTS);
+    expect(recurring).not.toHaveProperty('referralDiscountCents');
+    expect(recurring).not.toHaveProperty('discountSource');
+  });
+});
