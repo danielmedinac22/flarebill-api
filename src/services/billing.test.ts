@@ -1,5 +1,5 @@
 import { describe, it, expect } from '@jest/globals';
-import { calculateFirstCharge } from './billing';
+import { calculateFirstCharge, calculateRecurringCharge } from './billing';
 
 describe('calculateFirstCharge — enterprise referral first-charge discount (MSH-001)', () => {
   it('applies a 20% one-time discount when tier=enterprise, referral attributed, and flag enabled', () => {
@@ -149,4 +149,136 @@ describe('calculateFirstCharge — enterprise referral first-charge discount (MS
       });
     },
   );
+});
+
+describe('calculateRecurringCharge — referral discount must NOT leak into renewals (MSH-001 AC-4)', () => {
+  it('returns the standard enterprise recurring price with zero referral discount, even when the original checkout was referral-attributed', () => {
+    // Baseline: enterprise renewal with no referral context whatsoever.
+    // This is the current (pre-change) recurring Quote shape and is the
+    // authoritative reference for "what a renewal looks like".
+    const baseline = calculateRecurringCharge({
+      tier: 'enterprise',
+    });
+
+    // Sanity: baseline is a well-formed recurring Quote in integer cents.
+    expect(Number.isInteger(baseline.subtotalCents)).toBe(true);
+    expect(baseline.subtotalCents).toBeGreaterThan(0);
+    expect(Number.isInteger(baseline.discountCents)).toBe(true);
+    expect(baseline.discountCents).toBe(0);
+    expect(Number.isInteger(baseline.totalCents)).toBe(true);
+    expect(baseline.totalCents).toBe(baseline.subtotalCents);
+    expect(Array.isArray(baseline.discounts)).toBe(true);
+
+    // No referral_first_charge discount line should EVER appear on a renewal,
+    // because that source belongs strictly to the first-charge path (ADR-0002).
+    expect(
+      baseline.discounts.find(
+        (d: { sourceId: string; amountCents: number }) =>
+          d.sourceId === 'referral_first_charge',
+      ),
+    ).toBeUndefined();
+
+    // The recurring Quote must not carry first-charge-only fields. AC-4 spells out
+    // referralDiscountCents / discountSource explicitly — those belong to the
+    // checkout.completed analytics event, not subscription.renewed.
+    expect(
+      (baseline as Record<string, unknown>).referralDiscountCents,
+    ).toBeUndefined();
+    expect(
+      (baseline as Record<string, unknown>).discountSource,
+    ).toBeUndefined();
+
+    // Now: same enterprise tier, but simulate a renewal whose original checkout
+    // received the referral first-charge discount. We pass the same referral
+    // context plus the feature flag to prove the recurring path ignores both.
+    const renewalAfterReferralCheckout = calculateRecurringCharge({
+      tier: 'enterprise',
+      referral: { code: 'REF-ABC123', attributed: true },
+      flags: { enterpriseReferralFirstChargeDiscount: true },
+    });
+
+    // Every monetary field matches the baseline exactly — no discount leakage.
+    expect(renewalAfterReferralCheckout.subtotalCents).toBe(
+      baseline.subtotalCents,
+    );
+    expect(renewalAfterReferralCheckout.discountCents).toBe(0);
+    expect(renewalAfterReferralCheckout.discountCents).toBe(
+      baseline.discountCents,
+    );
+    expect(renewalAfterReferralCheckout.totalCents).toBe(baseline.totalCents);
+    expect(renewalAfterReferralCheckout.totalCents).toBe(
+      renewalAfterReferralCheckout.subtotalCents,
+    );
+
+    // No referral_first_charge line snuck into the renewal.
+    expect(Array.isArray(renewalAfterReferralCheckout.discounts)).toBe(true);
+    expect(
+      renewalAfterReferralCheckout.discounts.find(
+        (d: { sourceId: string; amountCents: number }) =>
+          d.sourceId === 'referral_first_charge',
+      ),
+    ).toBeUndefined();
+
+    // The discount line set is structurally identical to the baseline:
+    // same length, same sourceIds, same amounts. Proves nothing referral-shaped
+    // leaked into the recurring Quote.
+    expect(renewalAfterReferralCheckout.discounts.length).toBe(
+      baseline.discounts.length,
+    );
+    const norm = (
+      ds: ReadonlyArray<{ sourceId: string; amountCents: number }>,
+    ) =>
+      [...ds]
+        .map((d) => ({ sourceId: d.sourceId, amountCents: d.amountCents }))
+        .sort((a, b) => a.sourceId.localeCompare(b.sourceId));
+    expect(norm(renewalAfterReferralCheckout.discounts)).toEqual(
+      norm(baseline.discounts),
+    );
+
+    // First-charge-only fields stay absent on the recurring Quote, even when
+    // referral context is present. subscription.renewed must not carry these.
+    expect(
+      (renewalAfterReferralCheckout as Record<string, unknown>)
+        .referralDiscountCents,
+    ).toBeUndefined();
+    expect(
+      (renewalAfterReferralCheckout as Record<string, unknown>).discountSource,
+    ).toBeUndefined();
+  });
+
+  it('ignores the feature flag entirely on the recurring path (renewals are flag-immune)', () => {
+    // Flag OFF, no referral — canonical baseline for an enterprise renewal.
+    const baseline = calculateRecurringCharge({ tier: 'enterprise' });
+
+    // Flag ON, referral attributed — must produce the same renewal Quote.
+    const flagOnWithReferral = calculateRecurringCharge({
+      tier: 'enterprise',
+      referral: { code: 'REF-XYZ789', attributed: true },
+      flags: { enterpriseReferralFirstChargeDiscount: true },
+    });
+
+    // Flag ON, no referral — must also produce the same renewal Quote.
+    const flagOnNoReferral = calculateRecurringCharge({
+      tier: 'enterprise',
+      flags: { enterpriseReferralFirstChargeDiscount: true },
+    });
+
+    for (const variant of [flagOnWithReferral, flagOnNoReferral]) {
+      expect(variant.subtotalCents).toBe(baseline.subtotalCents);
+      expect(variant.discountCents).toBe(0);
+      expect(variant.totalCents).toBe(baseline.totalCents);
+      expect(
+        variant.discounts.find(
+          (d: { sourceId: string; amountCents: number }) =>
+            d.sourceId === 'referral_first_charge',
+        ),
+      ).toBeUndefined();
+      expect(
+        (variant as Record<string, unknown>).referralDiscountCents,
+      ).toBeUndefined();
+      expect(
+        (variant as Record<string, unknown>).discountSource,
+      ).toBeUndefined();
+    }
+  });
 });
