@@ -27,6 +27,9 @@ describe('POST /checkout — enterprise + referral first-charge discount (MSH-00
     setFeatureFlag('referral_first_charge_discount', true);
     upsertUser({ id: 'user-ent-1', email: 'ent1@example.com' });
     upsertUser({ id: 'user-ent-2', email: 'ent2@example.com' });
+    upsertUser({ id: 'user-ent-noref', email: 'ent-noref@example.com' });
+    upsertUser({ id: 'user-pro-ref', email: 'pro-ref@example.com' });
+    upsertUser({ id: 'user-free-ref', email: 'free-ref@example.com' });
   });
 
   afterEach(() => {
@@ -162,5 +165,124 @@ describe('POST /checkout — enterprise + referral first-charge discount (MSH-00
     expect((chargeEvent as any).chargeType).toBe('first');
     expect((chargeEvent as any).referralDiscountCents).toBe(0);
     expect(() => AnyEventSchema.parse(chargeEvent)).not.toThrow();
+  });
+
+  it('AC-2: leaves the enterprise first charge at full price when there is NO attributed referral — no discount line, charge.completed records zero referral discount', async () => {
+    // No /referrals/attribute call for this user.
+    const res = await request(app)
+      .post('/checkout')
+      .set('X-User-Id', 'user-ent-noref')
+      .send({ plan: 'enterprise' });
+
+    expect(res.status).toBe(200);
+    const quote = res.body.quote as {
+      subtotalCents: number;
+      totalCents: number;
+      currency: string;
+      discounts: Array<{ source: string; amountCents: number }>;
+      suppressed?: Array<{ source: string; reason: string }>;
+    };
+
+    // No referral discount line item.
+    expect(
+      quote.discounts.find((d) => d.source === 'referral_first_charge'),
+    ).toBeUndefined();
+
+    // No suppression entry either: the gate is simply unmet (no referral attribution),
+    // which is distinct from the AC-5 "suppressed because non-stacking" path.
+    if (Array.isArray(quote.suppressed)) {
+      expect(
+        quote.suppressed.find((s) => s.source === 'referral_first_charge'),
+      ).toBeUndefined();
+    }
+
+    // Total is unchanged from subtotal — invariant: no discount applied.
+    expect(quote.totalCents).toBe(quote.subtotalCents);
+    expect(res.body.charge.amountCents).toBe(quote.subtotalCents);
+    expect(res.body.charge.chargeType).toBe('first');
+
+    // Analytics: charge.completed exists with chargeType:'first', referralDiscountCents=0,
+    // and validates against the union schema (events-validated-before-emit).
+    const chargeEvent = captured.find((e) => e.type === 'charge.completed');
+    expect(chargeEvent).toBeDefined();
+    expect(chargeEvent).toMatchObject({
+      type: 'charge.completed',
+      chargeType: 'first',
+      plan: 'enterprise',
+      userId: 'user-ent-noref',
+    });
+    expect((chargeEvent as any).referralDiscountCents).toBe(0);
+    expect(() => AnyEventSchema.parse(chargeEvent)).not.toThrow();
+
+    // No renewal event on a first checkout (first-vs-recurring-charge-split).
+    expect(
+      captured.some((e) => e.type === 'subscription.renewed'),
+    ).toBe(false);
+  });
+
+  it('AC-3: leaves pro and free first charges at full price even WITH an attributed referral — discount is enterprise-only', async () => {
+    const cases: Array<{ userId: string; code: string; plan: 'pro' | 'free' }> = [
+      { userId: 'user-pro-ref', code: 'REF-PRO-1', plan: 'pro' },
+      { userId: 'user-free-ref', code: 'REF-FREE-1', plan: 'free' },
+    ];
+
+    for (const { userId, code, plan } of cases) {
+      // Attribute a referral first — the gate is on tier, not on attribution.
+      const attributeRes = await request(app)
+        .post('/referrals/attribute')
+        .set('X-User-Id', userId)
+        .send({ code });
+      expect(attributeRes.status).toBe(200);
+
+      // Reset captured events between sub-cases so we can pinpoint the right charge.completed.
+      captured = [];
+
+      const res = await request(app)
+        .post('/checkout')
+        .set('X-User-Id', userId)
+        .send({ plan });
+
+      expect(res.status).toBe(200);
+      const quote = res.body.quote as {
+        subtotalCents: number;
+        totalCents: number;
+        discounts: Array<{ source: string; amountCents: number }>;
+        suppressed?: Array<{ source: string; reason: string }>;
+      };
+
+      // No referral discount line item for non-enterprise tiers.
+      expect(
+        quote.discounts.find((d) => d.source === 'referral_first_charge'),
+      ).toBeUndefined();
+
+      // And no suppression entry — the gate failed on tier, not on stacking.
+      if (Array.isArray(quote.suppressed)) {
+        expect(
+          quote.suppressed.find((s) => s.source === 'referral_first_charge'),
+        ).toBeUndefined();
+      }
+
+      // Total equals subtotal: full-price quote.
+      expect(quote.totalCents).toBe(quote.subtotalCents);
+      expect(res.body.charge.amountCents).toBe(quote.subtotalCents);
+      expect(res.body.charge.chargeType).toBe('first');
+
+      // Analytics: charge.completed for this plan with zero referral discount; must validate.
+      const chargeEvent = captured.find((e) => e.type === 'charge.completed');
+      expect(chargeEvent).toBeDefined();
+      expect(chargeEvent).toMatchObject({
+        type: 'charge.completed',
+        chargeType: 'first',
+        plan,
+        userId,
+      });
+      expect((chargeEvent as any).referralDiscountCents).toBe(0);
+      expect(() => AnyEventSchema.parse(chargeEvent)).not.toThrow();
+
+      // No renewal event accompanies a first checkout.
+      expect(
+        captured.some((e) => e.type === 'subscription.renewed'),
+      ).toBe(false);
+    }
   });
 });
