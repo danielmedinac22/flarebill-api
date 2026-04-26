@@ -30,6 +30,7 @@ describe('POST /checkout — enterprise + referral first-charge discount (MSH-00
     upsertUser({ id: 'user-ent-noref', email: 'ent-noref@example.com' });
     upsertUser({ id: 'user-pro-ref', email: 'pro-ref@example.com' });
     upsertUser({ id: 'user-free-ref', email: 'free-ref@example.com' });
+    upsertUser({ id: 'user-ent-flagoff', email: 'ent-flagoff@example.com' });
   });
 
   afterEach(() => {
@@ -284,5 +285,77 @@ describe('POST /checkout — enterprise + referral first-charge discount (MSH-00
         captured.some((e) => e.type === 'subscription.renewed'),
       ).toBe(false);
     }
+  });
+
+  it('AC-8: with the feature flag DISABLED, an enterprise checkout WITH attributed referral is byte-identical to pre-change main — no discount line, no suppressed field, no new analytics fields populated', async () => {
+    // Override the beforeEach default: kill-switch the discount feature.
+    setFeatureFlag('referral_first_charge_discount', false);
+
+    // Attribute a referral so we exercise the "would-otherwise-discount" path; the
+    // flag is the only thing standing between this checkout and a 20% off quote.
+    const attributeRes = await request(app)
+      .post('/referrals/attribute')
+      .set('X-User-Id', 'user-ent-flagoff')
+      .send({ code: 'REF-ENT-FLAGOFF' });
+    expect(attributeRes.status).toBe(200);
+
+    const res = await request(app)
+      .post('/checkout')
+      .set('X-User-Id', 'user-ent-flagoff')
+      .send({ plan: 'enterprise' });
+
+    expect(res.status).toBe(200);
+    const quote = res.body.quote as {
+      subtotalCents: number;
+      totalCents: number;
+      currency: string;
+      discounts: Array<{ source: string; amountCents: number }>;
+      suppressed?: Array<{ source: string; reason: string }>;
+    };
+
+    // No referral discount line item — the feature is off.
+    expect(
+      quote.discounts.find((d) => d.source === 'referral_first_charge'),
+    ).toBeUndefined();
+
+    // Byte-identical to pre-change main: the new `suppressed` field must NOT
+    // appear on the response when the flag is off. The whole feature surface
+    // (including its suppression bookkeeping) is gated behind the flag.
+    expect((quote as Record<string, unknown>).suppressed).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(quote, 'suppressed')).toBe(
+      false,
+    );
+
+    // Total equals subtotal — no discount math ran at all.
+    expect(quote.totalCents).toBe(quote.subtotalCents);
+    expect(res.body.charge.amountCents).toBe(quote.subtotalCents);
+    expect(res.body.charge.chargeType).toBe('first');
+
+    // Analytics: charge.completed must validate, but the new
+    // `referralDiscountCents` field must NOT be populated when the flag is off
+    // (byte-identical to pre-change main means the field key is absent).
+    const chargeEvent = captured.find((e) => e.type === 'charge.completed') as
+      | (Record<string, unknown> & { type: string })
+      | undefined;
+    expect(chargeEvent).toBeDefined();
+    expect(chargeEvent).toMatchObject({
+      type: 'charge.completed',
+      chargeType: 'first',
+      plan: 'enterprise',
+      userId: 'user-ent-flagoff',
+    });
+    expect(chargeEvent!.referralDiscountCents).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(chargeEvent, 'referralDiscountCents'),
+    ).toBe(false);
+
+    // events-validated-before-emit: still parses against the union schema even
+    // without the new optional field present.
+    expect(() => AnyEventSchema.parse(chargeEvent)).not.toThrow();
+
+    // first-vs-recurring-charge-split: still no renewal event on first checkout.
+    expect(
+      captured.some((e) => e.type === 'subscription.renewed'),
+    ).toBe(false);
   });
 });
