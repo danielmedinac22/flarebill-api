@@ -6,6 +6,8 @@ import {
   listForReferrer,
   lookupByCode,
 } from '../services/referrals';
+import { emitEvent } from '../analytics';
+import { featureFlags } from '../config/flags';
 
 export const referralsRouter = Router();
 
@@ -24,15 +26,42 @@ referralsRouter.post('/referrals', async (req, res, next) => {
   }
 });
 
+const tierSchema = z.enum(['free', 'pro', 'enterprise']);
+
 const attributeSchema = z.object({
   code: z.string().min(1),
+  targetTier: tierSchema.optional(),
 });
 
 referralsRouter.post('/referrals/attribute', async (req, res, next) => {
   try {
-    const { code } = attributeSchema.parse(req.body);
+    const { code, targetTier } = attributeSchema.parse(req.body);
     const referral = await attributeReferral(code);
-    res.json({ referral });
+
+    const enterpriseDiscountFlagOn =
+      featureFlags.enterpriseFirstChargeReferralDiscount === true;
+    const eligibleForEnterpriseFirstCharge =
+      targetTier === 'enterprise' && enterpriseDiscountFlagOn;
+
+    const baseEvent = {
+      type: 'referral.attributed' as const,
+      referralId: referral.id,
+      referrerId: referral.referrerId,
+      refereeId: referral.refereeId,
+      code: referral.code,
+      attributedAt: referral.attributedAt ?? new Date().toISOString(),
+      ...(targetTier ? { targetTier } : {}),
+    };
+
+    const event = eligibleForEnterpriseFirstCharge
+      ? { ...baseEvent, eligibleFirstChargeDiscountPercent: 20 as const }
+      : baseEvent;
+
+    emitEvent(event);
+
+    res.json({
+      referral: { ...referral, eligibleForEnterpriseFirstCharge },
+    });
   } catch (err) {
     next(err);
   }
